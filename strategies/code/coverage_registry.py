@@ -536,6 +536,26 @@ def sync_from_disk(
                     pass
             if tier in (TIER_T0, TIER_T1):
                 quartr_id, latest_q_receipt = _extract_receipt_metadata(tdir)
+                if not cik:
+                    sec_dir = tdir / "materials" / "sec"
+                    if sec_dir.is_dir():
+                        for rf in sorted(sec_dir.glob("*.receipt.json"))[:15]:
+                            try:
+                                raw_rf = rf.read_text(encoding="utf-8-sig", errors="ignore")
+                                rd = json.loads(raw_rf)
+                                cand = str(rd.get("cik") or rd.get("entity_cik") or "").strip()
+                                if not cand:
+                                    for uk in ("url", "source_url", "filing_url", "index_url"):
+                                        m_ed = re.search(r"/edgar/data/0*(\d{4,10})/", str(rd.get(uk) or ""))
+                                        if m_ed:
+                                            cand = m_ed.group(1)
+                                            break
+                                if cand and cand.isdigit():
+                                    cik = cand.zfill(10)
+                                    is_sec_filer = 1
+                                    break
+                            except Exception:
+                                continue
                 if (tdir / "materials" / "filings_de").is_dir() and not cik:
                     is_sec_filer = 0
 

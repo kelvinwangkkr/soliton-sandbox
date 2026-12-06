@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "preregistered_at_utc": "2026-12-06T15:32:00Z",
+  "design_basis": [
+    "SOLITON/research/strategy_process_v1/news_to_trades_design_monsoon_20261203.md",
+    "SOLITON/research/strategy_process_v1/backtest_module_spec_20261124.md",
+    "review/B_design.md (Section 3)"
+  ],
+  "purpose": "Tier A1 Oracle Kill Test & Pilot Event Study on the top 5 measurable trade lemmas from types_of_trade.json. Tests the upper bound of edge net of spread/impact/borrow costs before building any Tier A2/B/C machinery.",
+  "universe_caveat": "PROTOTYPE_UNIVERSE_SURVIVORSHIP_WARNING: Local panel_us_v1 covers up to ~213 US names (5yr prices/events) and 46 core names (2yr daily consensus) plus 45 core tickers with SEC EDGAR supply filings. Results are a pilot diagnostic; definitive certification requires Raj's survivorship-free 1,000+ name Postgres panel (E2.4) and N>=440 independent events.",
+  "kill_rules": {
+    "min_oracle_net_car_bps": 50.0,
+    "min_pilot_clustered_t": 1.5,
+    "certification_t_threshold_broad_universe": 3.0,
+    "certification_min_events_broad_universe": 440,
+    "cost_model": "Empirical half-spread from panel.half_spread (clipped 1-50 bps, fallback 5 bps) x 2 sides + 5 bps market impact per leg + 100 bps/yr annualized short borrow accrual"
+  },
+  "lemmas": [
+    {
+      "id": "P0318",
+      "title": "Ahead of the preview flow",
+      "strategy": "03_fundamental_long_short",
+      "date_kind": "scheduled",
+      "test_type": "Tier_A1_Oracle",
+      "event_rule": "Scheduled earnings date T=0 with valid consensus history (2yr) or EAR proxy (5yr)",
+      "oracle_signal": "Sign of true [T-20..T+5] consensus revision (Sales/EBITDA/EPS composite) minus already-priced residual return [T-40..T-20]",
+      "holding_windows": ["[T-20..T-1] pre-print only", "[T-20..T+1] through print"]
+    },
+    {
+      "id": "P0213",
+      "title": "Earnings momentum with no price run yet",
+      "strategy": "02_growth_momentum",
+      "date_kind": "scheduled",
+      "test_type": "Tier_A1_and_A2_Gap",
+      "event_rule": "Earnings T=0 where consensus revises >=+2% (or <=-2%) over [T-2..T+2] while residual reaction [T-1..T+2] lags revision z-score by >=0.5sigma",
+      "holding_windows": ["[T+2..T+40] post-print drift"]
+    },
+    {
+      "id": "P0204",
+      "title": "A read-through along the supply chain / peer print",
+      "strategy": "02_growth_momentum",
+      "date_kind": "scheduled",
+      "test_type": "Tier_A1_Oracle_Monsoon_Core",
+      "event_rule": "Same-comps peer prints at T_peer with |AR_peer|>=1.5sigma while target prints T_self in [T_peer+5..T_peer+45]",
+      "oracle_signal": "Target true upcoming revision/surprise minus target Day-2 priced-in residual move [T_peer-1..T_peer+2]",
+      "holding_windows": ["[T_peer+2..T_self+1] Day 2 to target print+1"]
+    },
+    {
+      "id": "P0301",
+      "title": "Quality name, small miss, large fall",
+      "strategy": "03_fundamental_long_short",
+      "date_kind": "scheduled",
+      "test_type": "Tier_A1_Oracle_Dislocation",
+      "event_rule": "Earnings print T=0 with residual drop <=-1.5sigma (and <=-6%) where true forward consensus revision [T-2..T+10] is small (> -3%)",
+      "holding_windows": ["[T+2..T+40]", "[T+2..T+60] post-selloff mean reversion"]
+    },
+    {
+      "id": "P0315_P0611",
+      "title": "Dated, filed supply from a holder who will sell",
+      "strategy": "03_fundamental_long_short / 06_event_driven",
+      "date_kind": "filed",
+      "test_type": "Tier_A1_Filed_Supply_Event_Study",
+      "event_rule": "Independent SEC marketed supply/offering filings (424B5, 424B7, 424B4, 424B3, S-3, S-3ASR, F-3) with strict 16:00 ET acceptance_datetime alignment and 15-trading-day per-ticker cooldown",
+      "holding_windows": ["[T-10..T-1] pre-filing pressure (diagnostic)", "[T+1..T+20] post-supply absorption long", "[T+1..T+40] post-supply absorption long"]
+    }
+  ]
+}
