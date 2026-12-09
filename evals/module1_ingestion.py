@@ -144,12 +144,29 @@ def eval_e1_2_databento_cost_guard(pull_script: Path = Path("strategies/code/dat
     ok_neg, _ = check_databento_budget(-1.0, per_run_cap_usd=100.0)
 
     script_ok = False
+    blacklist_ok = False
     if pull_script.exists():
         src = pull_script.read_text(encoding="utf-8")
         script_ok = ("metadata.get_cost" in src) and ("DATABENTO_API_KEY" in src)
+        blacklist_ok = "GLBX-20260922-GF8P85MH99" in src
+
+    # Verify Massive shared-key 02:00-04:00 AM ET blackout & <5 req/min pacing guard
+    massive_guard_ok = False
+    try:
+        import sys
+        code_dir = str(Path("strategies/code").resolve())
+        if code_dir not in sys.path:
+            sys.path.insert(0, code_dir)
+        from massive_rate_guard import MIN_INTERVAL_SEC, is_massive_blackout_window  # noqa: PLC0415
+
+        t_blk = dt.datetime(2026, 12, 9, 7, 30, tzinfo=dt.timezone.utc)   # 02:30 AM EST -> MUST block
+        t_ok = dt.datetime(2026, 12, 9, 15, 0, tzinfo=dt.timezone.utc)    # 10:00 AM EST -> allowed
+        massive_guard_ok = is_massive_blackout_window(t_blk) and (not is_massive_blackout_window(t_ok)) and (MIN_INTERVAL_SEC >= 12.0)
+    except Exception:  # noqa: BLE001
+        massive_guard_ok = False
 
     guard_logic_ok = ok_under and (not ok_over_run) and (not ok_over_mo) and (not ok_neg)
-    passed = guard_logic_ok and script_ok
+    passed = guard_logic_ok and script_ok and blacklist_ok and massive_guard_ok
     return EvalResult(
         id="E1.2_databento_cost_guard",
         module="01_ingestion",
@@ -158,8 +175,10 @@ def eval_e1_2_databento_cost_guard(pull_script: Path = Path("strategies/code/dat
         metrics={
             "budget_guard_unit_checks_ok": guard_logic_ok,
             "pull_script_has_get_cost": script_ok,
+            "glbx_blacklist_enforced": blacklist_ok,
+            "massive_5rpm_and_2to4am_guard_ok": massive_guard_ok,
         },
-        reason="Databento metadata.get_cost() and hard per-run/monthly budget caps verified" if passed else "Cost guard failed",
+        reason="Databento get_cost(), GLBX blacklist & Massive 5rpm/2-4am ET guards verified" if passed else "Cost/quota/blacklist guard failed",
     )
 
 

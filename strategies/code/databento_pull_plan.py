@@ -30,11 +30,20 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from evals.module1_ingestion import check_databento_budget, run_with_bounded_retry, sha256_file  # noqa: E402
+from execution.venue_setup_check import load_work_env  # noqa: E402
 
 
 OUT_DIR = ROOT / "work/databento"
 CLEAN_DIR = ROOT / "work/data_clean"
 SPEND_LEDGER = OUT_DIR / "spend_ledger.json"
+
+# Hard-blacklisted batch jobs / IDs that MUST NEVER be downloaded or fetched (Kelvin guardrail)
+FORBIDDEN_DATABENTO_IDS = frozenset({"GLBX-20260922-GF8P85MH99"})
+
+
+def assert_not_forbidden_databento_target(target: str) -> None:
+    if any(bad in str(target) for bad in FORBIDDEN_DATABENTO_IDS):
+        raise PermissionError(f"BLOCK_FORBIDDEN_DATABENTO_ID: '{target}' is explicitly blacklisted.")
 
 DEFAULT_1M_PILOT_SYMBOLS = [
     "SPY", "QQQ", "IWM", "IGV", "XLK", "XLI", "XLF", "XLY", "XLC", "XLRE",
@@ -68,20 +77,20 @@ def build_pull_specs(
             "schema": "ohlcv-1d",
             "stype_in": "raw_symbol",
             "symbols": "ALL_SYMBOLS",
-            "start": "2021-01-01",
-            "end": "2026-12-04",
-            "purpose": "Full US NMS survivorship-free daily OHLCV (~3,000+ liquid equities incl. 2021-2025 delistings)",
+            "start": "2023-03-28",
+            "end": "2026-12-08",
+            "purpose": "Full US NMS survivorship-free daily OHLCV (~10,000+ equities incl. 2023-2025 delistings; $0 on plan)",
         },
         {
             "phase": "equities_daily",
-            "name": "us_equities_def_5y",
-            "dataset": "EQUS.MINI",
-            "schema": "definition",
+            "name": "us_equities_xnas_daily_5y",
+            "dataset": "XNAS.ITCH",
+            "schema": "ohlcv-1d",
             "stype_in": "raw_symbol",
             "symbols": "ALL_SYMBOLS",
             "start": "2021-01-01",
-            "end": "2026-12-04",
-            "purpose": "Instrument definitions & symbol/delisting metadata for E2.4 survivorship & corporate-action cleaning",
+            "end": "2026-12-08",
+            "purpose": "Full 5.9-yr Nasdaq ITCH survivorship-free daily OHLCV (2021-2026 incl. 2021-2025 delistings; $0 on plan)",
         },
         {
             "phase": "equities_1m",
@@ -167,14 +176,15 @@ def audit_downloaded_equs() -> int:
         return 1
 
     store = db.DBNStore.from_file(str(dbn_path))
-    df = store.to_df()
-    # Expect symbol column + timestamp index
-    sym_col = "symbol" if "symbol" in df.columns else None
-    if sym_col is None:
-        print("ERROR: `symbol` column missing from decoded DBN frame.", file=sys.stderr)
+    df = store.to_df().reset_index()
+    sym_col = "symbol" if ("symbol" in df.columns and df["symbol"].notna().any()) else "instrument_id"
+    ts_col = "ts_event" if "ts_event" in df.columns else df.columns[0]
+    if sym_col not in df.columns:
+        print("ERROR: neither `symbol` nor `instrument_id` column found in decoded DBN frame.", file=sys.stderr)
         return 1
 
-    last_dates = df.groupby(sym_col).apply(lambda g: g.index.max().date())
+    last_ts = df.groupby(sym_col)[ts_col].max()
+    last_dates = [ts.date() if hasattr(ts, "date") else dt.date.fromisoformat(str(ts)[:10]) for ts in last_ts]
     delist_21_25 = int(sum(1 for d in last_dates if dt.date(2021, 1, 1) <= d <= dt.date(2025, 12, 31)))
     CLEAN_DIR.mkdir(parents=True, exist_ok=True)
     audit = {
@@ -213,6 +223,7 @@ def main() -> int:
     if args.audit_downloaded:
         return audit_downloaded_equs()
 
+    load_work_env()
     specs = build_pull_specs(
         phase=args.phase,
         symbols_1m_file=args.symbols_1m_file,
@@ -249,6 +260,8 @@ def main() -> int:
     estimates: list[tuple[dict[str, Any], float]] = []
     total_cost = 0.0
     for spec in specs:
+        assert_not_forbidden_databento_target(spec["name"])
+        assert_not_forbidden_databento_target(spec["dataset"])
         cost, _ = run_with_bounded_retry(
             lambda s=spec: float(
                 client.metadata.get_cost(
