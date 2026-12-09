@@ -50,13 +50,17 @@ def _load_ranked_kalshi_scores() -> tuple[str, list[dict[str, Any]]]:
     # IS-frozen Wave 5b Regularized Kelly weights: 0.173 E2 + 0.827 E6
     comb = np.where(np.isfinite(s_e2) & np.isfinite(s_e6), 0.173 * s_e2 + 0.827 * s_e6, np.nan)
 
+    ret = data["ret"]
+    vol20_arr = np.nanstd(ret[-20:], axis=0)
     ranked = []
     for idx in np.where(np.isfinite(comb))[0]:
         sym = symbols[idx]
+        v20 = float(vol20_arr[idx]) if np.isfinite(vol20_arr[idx]) and vol20_arr[idx] > 1e-4 else 0.02
         ranked.append({
             "symbol": sym,
             "ticker": f"KX{sym}PERP",
             "score": round(float(comb[idx]), 4),
+            "vol20": round(v20, 5),
             "last_close": round(float(data["close"][-1, idx]), 2),
         })
     ranked.sort(key=lambda x: x["score"], reverse=True)
@@ -142,12 +146,19 @@ def build_rebalance_plan(
 
     targets_usd: dict[str, float] = {}
     mkt_cache: dict[str, dict[str, Any]] = {}
-    for item in longs:
-        targets_usd[item["ticker"]] = leg_usd
-        mkt_cache[item["ticker"]] = item["market"]
-    for item in shorts:
-        targets_usd[item["ticker"]] = -leg_usd
-        mkt_cache[item["ticker"]] = item["market"]
+    side_budget = equity_usd * eff_gross * 0.5
+    # Inverse-volatility leg sizing (clamped [0.65x, 1.45x] around equal weight) to neutralize beta/vol tilt!
+    for grp, sign in ((longs, 1.0), (shorts, -1.0)):
+        if not grp:
+            continue
+        inv_v = np.array([1.0 / max(float(it.get("vol20", 0.02)), 0.008) for it in grp], dtype=np.float64)
+        w_rel = inv_v / float(np.sum(inv_v))
+        eq_w = 1.0 / len(grp)
+        w_rel = np.clip(w_rel, 0.65 * eq_w, 1.45 * eq_w)
+        w_rel /= float(np.sum(w_rel))
+        for it, wi in zip(grp, w_rel):
+            targets_usd[it["ticker"]] = round(sign * side_budget * float(wi), 2)
+            mkt_cache[it["ticker"]] = it["market"]
 
     all_tkrs = sorted(set(targets_usd.keys()) | set(cur_pos_usd.keys()))
     orders = []
