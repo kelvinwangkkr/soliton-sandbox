@@ -33,11 +33,31 @@ sys.path.insert(0, str(ROOT / "strategies/code"))
 from execution.kalshi_perps_client import KalshiPerpsClient, build_margin_order_payload  # noqa: E402
 from test_17_statarb_pca_and_regime import PANEL_PATH, build_institutional_signals  # noqa: E402
 
+SEC_PANEL_PATH = ROOT / "work/data_clean/pit_sec_xbrl_panel_v1.npz"
+KG_DB_PATH = ROOT / "work/kg/soliton_knowledge_graph.sqlite"
 PLAN_OUT = ROOT / "work/results/kalshi_rebalance_plan_latest.json"
 HWM_PATH = ROOT / "work/results/kalshi_hwm_state.json"
 
 
-def _load_ranked_kalshi_scores() -> tuple[str, list[dict[str, Any]]]:
+def _zscore_vec(x: np.ndarray) -> np.ndarray:
+    out = np.full_like(x, np.nan, dtype=np.float64)
+    fin = np.isfinite(x)
+    if int(np.sum(fin)) < 10:
+        return out
+    vals = x[fin]
+    sd = float(np.std(vals, ddof=1))
+    if sd > 1e-8:
+        out[fin] = np.clip((vals - float(np.mean(vals))) / sd, -3.0, 3.0)
+    return out
+
+
+def _load_ranked_kalshi_scores(engine: str = "3engine") -> tuple[str, list[dict[str, Any]]]:
+    """Compute latest Kalshi-100 composite scores.
+    - `3engine` (default, Wave 10 champion: OOS SR +0.96, 2x +0.86, DD -9.5% vs -21.4%):
+        0.312 * z(Pillar1_PCA_IdioTrend) + 0.362 * z(KG1_SupplyChain_LeadLag_20d) + 0.326 * z(P0207_CashConv_PIT_SEC)
+    - `pca_only` (Wave 5b baseline):
+        0.173 * E2_PCA_Residual_Mom_126_21 + 0.827 * E6_Idio_Efficiency_Trend60d
+    """
     npz = np.load(PANEL_PATH, allow_pickle=False)
     data = {k: npz[k] for k in npz.files}
     dates = [str(d) for d in data["dates"]]
@@ -47,21 +67,72 @@ def _load_ranked_kalshi_scores() -> tuple[str, list[dict[str, Any]]]:
     sigs = build_institutional_signals(data, is_kalshi, min_adv=1_000_000.0, n_factors=3)
     s_e2 = sigs["E2_PCA_Residual_Mom_126_21"][0][-1]
     s_e6 = sigs["E6_Idio_Efficiency_Trend60d"][0][-1]
-    # IS-frozen Wave 5b Regularized Kelly weights: 0.173 E2 + 0.827 E6
-    comb = np.where(np.isfinite(s_e2) & np.isfinite(s_e6), 0.173 * s_e2 + 0.827 * s_e6, np.nan)
+    p1_raw = np.where(np.isfinite(s_e2) & np.isfinite(s_e6), 0.173 * s_e2 + 0.827 * s_e6, np.nan)
+    z_p1 = _zscore_vec(p1_raw)
 
     ret = data["ret"]
+    close = data["close"]
     vol20_arr = np.nanstd(ret[-20:], axis=0)
+    vol60_arr = np.nanstd(ret[-60:], axis=0) * np.sqrt(252.0)
+    with np.errstate(all="ignore"):
+        r20_last = np.where((close[-21] > 0) & (close[-1] > 0), close[-1] / close[-21] - 1.0, np.nan)
+
+    # Engine 2: KG1_SupplyChain_LeadLag_20d (P0204/P1015, corr -0.19 vs Pillar 1)
+    z_kg1 = np.full(len(symbols), np.nan, dtype=np.float64)
+    if engine == "3engine" and KG_DB_PATH.exists():
+        import kg_company_ontology_signals as kg  # noqa: E402
+        k_idx = np.where(is_kalshi)[0]
+        k_syms = [symbols[i] for i in k_idx]
+        mats = kg.load_kg_matrices(k_syms)
+        r20_k = r20_last[k_idx]
+        v60_k = vol60_arr[k_idx]
+        ra20_k = np.where(np.isfinite(r20_k) & np.isfinite(v60_k) & (v60_k > 0.05) & (np.abs(r20_k) < 0.65), r20_k / v60_k, np.nan)
+        vc_prop = kg._graph_propagate(mats["A_vc"], ra20_k[None, :])[0]
+        z_kg1_k = _zscore_vec(vc_prop - 0.50 * ra20_k)
+        z_kg1[k_idx] = z_kg1_k
+
+    # Engine 3: P0207 Cash Conversion / Sloan Accruals from Local PIT SEC XBRL (corr -0.06 vs Pillar 1)
+    z_p0207 = np.full(len(symbols), np.nan, dtype=np.float64)
+    if engine == "3engine" and SEC_PANEL_PATH.exists():
+        sec_npz = np.load(SEC_PANEL_PATH, allow_pickle=True)
+        sec_syms = {str(s).upper(): j for j, s in enumerate(sec_npz["symbols"])}
+        cc_last = sec_npz["cash_conv_accrual"][-1]
+        cc_aligned = np.full(len(symbols), np.nan, dtype=np.float64)
+        for i in np.where(is_kalshi)[0]:
+            j = sec_syms.get(symbols[i].upper())
+            if j is not None and np.isfinite(cc_last[j]):
+                cc_aligned[i] = float(cc_last[j])
+        z_p0207 = _zscore_vec(cc_aligned)
+
+    if engine == "3engine":
+        # Strictly IS-fitted Kalshi_3Engine_InvVol weights (0.312 P1 + 0.362 KG1 + 0.326 P0207), renormalized over finite engines
+        w_e = np.array([0.312, 0.362, 0.326], dtype=np.float64)
+        M = np.vstack([z_p1, z_kg1, z_p0207])
+        fin_m = np.isfinite(M)
+        w_sum = np.sum(fin_m * w_e[:, None], axis=0)
+        with np.errstate(all="ignore"):
+            comb = np.where(np.isfinite(z_p1) & (w_sum > 0.25), np.nansum(M * w_e[:, None], axis=0) / w_sum, np.nan)
+    else:
+        comb = p1_raw
+
+    # E2.2 corporate-action outlier guard: skip tickers with extreme >65% 20d jump/drop (e.g. unadjusted splits)
+    comb = np.where(np.isfinite(r20_last) & (np.abs(r20_last) < 0.65), comb, np.nan)
+
     ranked = []
     for idx in np.where(np.isfinite(comb))[0]:
         sym = symbols[idx]
+        if sym.upper() in ("SPY", "QQQ", "IWM", "DIA"):
+            continue
         v20 = float(vol20_arr[idx]) if np.isfinite(vol20_arr[idx]) and vol20_arr[idx] > 1e-4 else 0.02
         ranked.append({
             "symbol": sym,
             "ticker": f"KX{sym}PERP",
             "score": round(float(comb[idx]), 4),
+            "z_p1": round(float(z_p1[idx]), 2) if np.isfinite(z_p1[idx]) else None,
+            "z_kg1": round(float(z_kg1[idx]), 2) if np.isfinite(z_kg1[idx]) else None,
+            "z_p0207": round(float(z_p0207[idx]), 2) if np.isfinite(z_p0207[idx]) else None,
             "vol20": round(v20, 5),
-            "last_close": round(float(data["close"][-1, idx]), 2),
+            "last_close": round(float(close[-1, idx]), 2),
         })
     ranked.sort(key=lambda x: x["score"], reverse=True)
     return dates[-1], ranked
@@ -98,6 +169,7 @@ def build_rebalance_plan(
     max_spread_bps: float = 15.0,
     max_order_usd: float = 25.0,
     deadband_usd: float = 2.50,
+    engine: str = "3engine",
 ) -> dict[str, Any]:
     client = KalshiPerpsClient(mode="LIVE")
     bal = client.get_balance()
@@ -120,7 +192,7 @@ def build_rebalance_plan(
         if tkr and abs(qty) > 0 and px > 0:
             cur_pos_usd[tkr] = qty * px
 
-    as_of, ranked = _load_ranked_kalshi_scores()
+    as_of, ranked = _load_ranked_kalshi_scores(engine=engine)
 
     def _pick_tradable(candidates: list[dict[str, Any]], side: str) -> list[dict[str, Any]]:
         picked = []
@@ -198,7 +270,8 @@ def build_rebalance_plan(
     plan = {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "signal_as_of_date": as_of,
-        "strategy": "Kalshi100_PCA_IdioTrend",
+        "strategy": "Kalshi_3Engine_InvVol" if engine == "3engine" else "Kalshi100_PCA_IdioTrend",
+        "engine": engine,
         "equity_usd": round(equity_usd, 2),
         "hwm_usd": round(hwm, 2),
         "kill_switch": ks_status,
@@ -263,6 +336,7 @@ def main() -> None:
     p.add_argument("--top-k", type=int, default=6)
     p.add_argument("--max-spread-bps", type=float, default=15.0)
     p.add_argument("--max-order-usd", type=float, default=25.0)
+    p.add_argument("--engine", choices=["3engine", "pca_only"], default="3engine", help="3engine (P1+KG1+P0207, DD -9.5%) or legacy pca_only")
     p.add_argument("--repeg-unfilled", action="store_true", help="Cancel & re-peg unfilled resting orders to fresh live BBO")
     p.add_argument("--live", action="store_true", help="Enable live submission (requires --confirm)")
     p.add_argument("--confirm", action="store_true", help="Explicit confirmation flag for live order submission")
@@ -278,8 +352,9 @@ def main() -> None:
         top_k=args.top_k,
         max_spread_bps=args.max_spread_bps,
         max_order_usd=args.max_order_usd,
+        engine=args.engine,
     )
-    print(f"=== Kalshi100_PCA_IdioTrend Rebalance Plan (Equity=${plan['equity_usd']:.2f} @ {plan['effective_gross_lev']}x | {plan['kill_switch']}) ===")
+    print(f"=== {plan['strategy']} Rebalance Plan (Equity=${plan['equity_usd']:.2f} @ {plan['effective_gross_lev']}x | {plan['kill_switch']}) ===")
     print(f"  Longs={plan['n_longs']} | Shorts={plan['n_shorts']} | Per-Leg=${plan['per_leg_usd']:.2f} | Total Gross=${plan['total_planned_gross_usd']:.2f}")
     for o in plan["orders"]:
         pl = o["payload"]
