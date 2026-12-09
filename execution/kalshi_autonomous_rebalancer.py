@@ -110,9 +110,9 @@ def build_rebalance_plan(
     # Current open positions map: ticker -> signed notional USD
     cur_pos_usd: dict[str, float] = {}
     for p in pos_resp.get("positions", []):
-        tkr = str(p.get("ticker", "")).upper()
+        tkr = str(p.get("market_ticker") or p.get("ticker") or "").upper()
         qty = float(p.get("position") or p.get("size") or 0.0)
-        px = float(p.get("mark_price") or p.get("average_entry_price") or 0.0)
+        px = float(p.get("mark_price") or p.get("entry_price") or p.get("average_entry_price") or 0.0)
         if tkr and abs(qty) > 0 and px > 0:
             cur_pos_usd[tkr] = qty * px
 
@@ -204,15 +204,63 @@ def build_rebalance_plan(
     return plan
 
 
+def repeg_unfilled_orders(*, max_spread_bps: float = 15.0, max_order_usd: float = 25.0) -> list[dict[str, Any]]:
+    """Cancel any still-resting unfilled orders (remaining_count > 0) and re-peg them to fresh live BBO (post-only)."""
+    client = KalshiPerpsClient(mode="LIVE")
+    orders = client.get_open_orders().get("orders", [])
+    results = []
+    for o in orders:
+        rem = float(o.get("remaining_count") or 0.0)
+        if rem <= 1e-9:
+            continue
+        oid = str(o.get("order_id") or "")
+        tkr = str(o.get("ticker") or o.get("market_ticker") or "").upper()
+        side_raw = str(o.get("side") or "").lower()
+        order_side = "buy" if side_raw == "bid" else "sell"
+        try:
+            client.cancel_order(oid)
+            mkt = client.get_market(tkr)
+            bid = float(mkt.get("bid") or 0.0)
+            ask = float(mkt.get("ask") or 0.0)
+            mid = 0.5 * (bid + ask)
+            notional = rem * max(mid, ask) * 1.005
+            ok, reason, payload = build_margin_order_payload(
+                market=mkt,
+                side=order_side,
+                notional_usd=notional,
+                post_only=True,
+                reduce_only=False,
+                max_order_usd=max_order_usd,
+                max_spread_bps=max_spread_bps,
+            )
+            if ok:
+                # Preserve exact remaining quantity if quantized nicely
+                resp = client.submit_order(payload, log_ledger=True)
+                rec = {"ticker": tkr, "action": "REPEGGED", "new_price": payload["price"], "qty": payload["count"], "order_id": resp.get("order_id")}
+            else:
+                rec = {"ticker": tkr, "action": "CANCELLED_SKIPPED", "reason": reason}
+        except Exception as exc:
+            rec = {"ticker": tkr, "action": "ERROR", "error": str(exc)}
+        print(" ", rec)
+        results.append(rec)
+    return results
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--gross-lev", type=float, default=2.0)
     p.add_argument("--top-k", type=int, default=6)
     p.add_argument("--max-spread-bps", type=float, default=15.0)
     p.add_argument("--max-order-usd", type=float, default=25.0)
+    p.add_argument("--repeg-unfilled", action="store_true", help="Cancel & re-peg unfilled resting orders to fresh live BBO")
     p.add_argument("--live", action="store_true", help="Enable live submission (requires --confirm)")
     p.add_argument("--confirm", action="store_true", help="Explicit confirmation flag for live order submission")
     args = p.parse_args()
+
+    if args.repeg_unfilled and args.live and args.confirm:
+        print("=== Re-pegging Unfilled Resting Orders to Live BBO (post_only=True) ===")
+        repeg_unfilled_orders(max_spread_bps=args.max_spread_bps, max_order_usd=args.max_order_usd)
+        return
 
     plan = build_rebalance_plan(
         gross_lev=args.gross_lev,
