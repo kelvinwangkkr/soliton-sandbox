@@ -182,13 +182,19 @@ class KalshiPerpsClient:
             headers["KALSHI-ACCESS-SIGNATURE"] = sig
 
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
-        try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"Kalshi HTTP {exc.code} on {method} {endpoint}: {err_body}") from exc
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                if exc.code == 429 and attempt < 2:
+                    import time as _t
+                    _t.sleep(1.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"Kalshi HTTP {exc.code} on {method} {endpoint}: {err_body}") from exc
+        raise RuntimeError(f"Kalshi request exhausted retries on {method} {endpoint}")
 
     # Public read-only endpoints
     def get_market(self, ticker: str) -> dict[str, Any]:
