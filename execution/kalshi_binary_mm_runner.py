@@ -111,34 +111,44 @@ def compute_and_stage_quotes(
         if yes_bid_c is not None and 1 <= yes_bid_c <= 98:
             orders_to_send.append({
                 "ticker": tkr,
-                "action": "buy",
-                "side": "yes",
-                "type": "limit",
-                "count": quote_qty,
-                "yes_price": yes_bid_c,
-                "post_only": True,
                 "client_order_id": str(uuid.uuid4()),
+                "side": "bid",
+                "count": f"{quote_qty:.2f}",
+                "price": f"{yes_bid_c / 100.0:.4f}",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross",
+                "post_only": True,
+                "cancel_order_on_pause": False,
+                "reduce_only": False,
+                "subaccount": 0,
+                "exchange_index": 0,
             })
-        if no_bid_c is not None and 1 <= no_bid_c <= 98:
+        if yes_ask_c is not None and 2 <= yes_ask_c <= 99:
             orders_to_send.append({
                 "ticker": tkr,
-                "action": "buy",
-                "side": "no",
-                "type": "limit",
-                "count": quote_qty,
-                "no_price": no_bid_c,
-                "post_only": True,
                 "client_order_id": str(uuid.uuid4()),
+                "side": "ask",
+                "count": f"{quote_qty:.2f}",
+                "price": f"{yes_ask_c / 100.0:.4f}",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross",
+                "post_only": True,
+                "cancel_order_on_pause": False,
+                "reduce_only": False,
+                "subaccount": 0,
+                "exchange_index": 0,
             })
 
         submitted = []
         if live and confirm:
             for payload in orders_to_send:
                 try:
-                    resp = client._request("POST", "/portfolio/orders", auth=True, body=payload)
-                    submitted.append({"side": payload["side"], "order_id": resp.get("order", {}).get("order_id"), "status": resp.get("order", {}).get("status")})
+                    resp = client._request("POST", "/portfolio/events/orders", auth=True, body=payload)
+                    ord_obj = resp.get("order", resp)
+                    submitted.append({"side": payload["side"], "price": payload["price"], "order_id": ord_obj.get("order_id"), "status": ord_obj.get("status", "ok")})
                 except Exception as exc:
-                    submitted.append({"side": payload["side"], "error": str(exc)[:160]})
+                    submitted.append({"side": payload["side"], "price": payload["price"], "error": str(exc)[:200]})
+                print(f"    -> {submitted[-1]}")
 
         row = {
             "ticker": tkr,
