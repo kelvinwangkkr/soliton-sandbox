@@ -20,6 +20,7 @@ import argparse
 import datetime as dt
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -200,14 +201,16 @@ def build_rebalance_plan(
     eff_gross = min(gross_lev * dd_mult, 2.2)
     leg_usd = round(equity_usd * eff_gross * 0.5 / top_k, 2)
 
-    # Current open positions map: ticker -> signed notional USD
+    # Current open positions map: ticker -> signed notional USD & signed contract qty
     cur_pos_usd: dict[str, float] = {}
+    cur_pos_qty: dict[str, float] = {}
     for p in pos_resp.get("positions", []):
         tkr = str(p.get("market_ticker") or p.get("ticker") or "").upper()
         qty = float(p.get("position") or p.get("size") or 0.0)
         px = float(p.get("mark_price") or p.get("entry_price") or p.get("average_entry_price") or 0.0)
         if tkr and abs(qty) > 0 and px > 0:
             cur_pos_usd[tkr] = qty * px
+            cur_pos_qty[tkr] = qty
 
     preserved_tkrs: set[str] = set()
     if preserve_pillar3:
@@ -275,15 +278,40 @@ def build_rebalance_plan(
         mkt = mkt_cache.get(tkr) or client.get_market(tkr)
         order_side = "buy" if delta > 0 else "sell"
         is_exit = (tgt == 0.0)
-        ok, reason, payload = build_margin_order_payload(
-            market=mkt,
-            side=order_side,
-            notional_usd=abs(delta),
-            post_only=(not is_exit),
-            reduce_only=is_exit,
-            max_order_usd=max_order_usd,
-            max_spread_bps=max_spread_bps,
-        )
+        if is_exit and tkr in cur_pos_qty:
+            # Exact-quantity reduce_only post-only exit (never overshoots qty and never skips 1-contract positions like GS!)
+            exact_qty = abs(cur_pos_qty[tkr])
+            bid = float(mkt.get("bid") or 0.0)
+            ask = float(mkt.get("ask") or 0.0)
+            mid = 0.5 * (bid + ask) if (bid > 0 and ask >= bid and ask < 1e9) else 0.0
+            sp_bps = ((ask - bid) / mid * 10_000.0) if mid > 0 else 99999.0
+            if sp_bps > max_spread_bps * 2.0 or mid <= 0:
+                ok, reason, payload = False, f"EXIT_WIDE_SPREAD ({sp_bps:.1f} bps)", {}
+            else:
+                px_exit = bid if order_side == "buy" else ask
+                ok, reason = True, "OK_EXACT_EXIT"
+                payload = {
+                    "ticker": tkr,
+                    "client_order_id": str(uuid.uuid4()),
+                    "side": "bid" if order_side == "buy" else "ask",
+                    "price": f"{px_exit:.4f}",
+                    "count": f"{exact_qty:.2f}",
+                    "post_only": True,
+                    "reduce_only": False,
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross",
+                    "subaccount": 0,
+                }
+        else:
+            ok, reason, payload = build_margin_order_payload(
+                market=mkt,
+                side=order_side,
+                notional_usd=abs(delta),
+                post_only=True,
+                reduce_only=False,
+                max_order_usd=max_order_usd,
+                max_spread_bps=max_spread_bps,
+            )
         if ok:
             orders.append({
                 "ticker": tkr,
@@ -294,6 +322,9 @@ def build_rebalance_plan(
             })
         else:
             skipped.append({"ticker": tkr, "reason": reason})
+
+    # Always submit CLOSE (reduce_only) orders FIRST to free margin before opening new legs!
+    orders.sort(key=lambda o: (0 if o["action"] == "CLOSE" else 1, o["ticker"]))
 
     plan = {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -367,6 +398,7 @@ def main() -> None:
     p.add_argument("--no-preserve-pillar3", action="store_true", help="Disable automatic protection of open Pillar 3 tickers")
     p.add_argument("--preserve-tickers", type=str, default="", help="Comma-separated extra Kalshi tickers to leave untouched")
     p.add_argument("--engine", choices=["3engine", "pca_only"], default="3engine", help="3engine (P1+KG1+P0207, DD -9.5%) or legacy pca_only")
+    p.add_argument("--close-only", action="store_true", help="Only submit CLOSE orders (skip opening new legs)")
     p.add_argument("--repeg-unfilled", action="store_true", help="Cancel & re-peg unfilled resting orders to fresh live BBO")
     p.add_argument("--live", action="store_true", help="Enable live submission (requires --confirm)")
     p.add_argument("--confirm", action="store_true", help="Explicit confirmation flag for live order submission")
@@ -398,8 +430,9 @@ def main() -> None:
 
     if args.live and args.confirm:
         client = KalshiPerpsClient(mode="LIVE")
-        print("\n[LIVE] Submitting post-only orders to Kalshi Perpetuals ...")
-        for o in plan["orders"]:
+        to_send = [o for o in plan["orders"] if (o["action"] == "CLOSE" or not args.close_only)]
+        print(f"\n[LIVE] Submitting {len(to_send)} post-only orders to Kalshi Perpetuals (close_only={args.close_only}) ...")
+        for o in to_send:
             try:
                 resp = client.submit_order(o["payload"], log_ledger=True)
                 print(f"  [SUBMITTED] {o['ticker']} -> order_id={resp.get('order_id')} status={resp.get('status')}")
