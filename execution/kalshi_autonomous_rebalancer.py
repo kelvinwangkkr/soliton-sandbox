@@ -35,8 +35,23 @@ from test_17_statarb_pca_and_regime import PANEL_PATH, build_institutional_signa
 
 SEC_PANEL_PATH = ROOT / "work/data_clean/pit_sec_xbrl_panel_v1.npz"
 KG_DB_PATH = ROOT / "work/kg/soliton_knowledge_graph.sqlite"
+PILLAR3_TRADES_PATH = ROOT / "work/results/kalshi_pillar3_live_trades.json"
 PLAN_OUT = ROOT / "work/results/kalshi_rebalance_plan_latest.json"
 HWM_PATH = ROOT / "work/results/kalshi_hwm_state.json"
+
+
+def _load_pillar3_preserved_tickers() -> set[str]:
+    out: set[str] = set()
+    if PILLAR3_TRADES_PATH.exists():
+        try:
+            d = json.loads(PILLAR3_TRADES_PATH.read_text(encoding="utf-8"))
+            for o in d.get("orders", []):
+                tk = str(o.get("ticker") or "").upper()
+                if tk:
+                    out.add(tk)
+        except Exception:
+            pass
+    return out
 
 
 def _zscore_vec(x: np.ndarray) -> np.ndarray:
@@ -164,12 +179,14 @@ def _update_hwm_and_gross_mult(equity_usd: float) -> tuple[float, float, str]:
 
 def build_rebalance_plan(
     *,
-    gross_lev: float = 2.0,
+    gross_lev: float = 1.8,
     top_k: int = 6,
     max_spread_bps: float = 15.0,
     max_order_usd: float = 25.0,
     deadband_usd: float = 2.50,
     engine: str = "3engine",
+    preserve_pillar3: bool = True,
+    extra_preserve: set[str] | None = None,
 ) -> dict[str, Any]:
     client = KalshiPerpsClient(mode="LIVE")
     bal = client.get_balance()
@@ -192,7 +209,15 @@ def build_rebalance_plan(
         if tkr and abs(qty) > 0 and px > 0:
             cur_pos_usd[tkr] = qty * px
 
+    preserved_tkrs: set[str] = set()
+    if preserve_pillar3:
+        preserved_tkrs |= _load_pillar3_preserved_tickers()
+    if extra_preserve:
+        preserved_tkrs |= {t.upper() for t in extra_preserve}
+
     as_of, ranked = _load_ranked_kalshi_scores(engine=engine)
+    # Exclude preserved Pillar 3 tickers from Pillar 1 candidate selection so books never collide
+    ranked = [c for c in ranked if c["ticker"].upper() not in preserved_tkrs]
 
     def _pick_tradable(candidates: list[dict[str, Any]], side: str) -> list[dict[str, Any]]:
         picked = []
@@ -236,6 +261,9 @@ def build_rebalance_plan(
     orders = []
     skipped = []
     for tkr in all_tkrs:
+        if tkr in preserved_tkrs:
+            skipped.append({"ticker": tkr, "reason": "preserved_pillar3_position"})
+            continue
         tgt = targets_usd.get(tkr, 0.0)
         cur = cur_pos_usd.get(tkr, 0.0)
         delta = tgt - cur
@@ -332,10 +360,12 @@ def repeg_unfilled_orders(*, max_spread_bps: float = 15.0, max_order_usd: float 
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--gross-lev", type=float, default=2.0)
+    p.add_argument("--gross-lev", type=float, default=1.8, help="Pillar 1 gross leverage (default 1.8x leaves margin headroom for Pillar 3)")
     p.add_argument("--top-k", type=int, default=6)
     p.add_argument("--max-spread-bps", type=float, default=15.0)
     p.add_argument("--max-order-usd", type=float, default=25.0)
+    p.add_argument("--no-preserve-pillar3", action="store_true", help="Disable automatic protection of open Pillar 3 tickers")
+    p.add_argument("--preserve-tickers", type=str, default="", help="Comma-separated extra Kalshi tickers to leave untouched")
     p.add_argument("--engine", choices=["3engine", "pca_only"], default="3engine", help="3engine (P1+KG1+P0207, DD -9.5%) or legacy pca_only")
     p.add_argument("--repeg-unfilled", action="store_true", help="Cancel & re-peg unfilled resting orders to fresh live BBO")
     p.add_argument("--live", action="store_true", help="Enable live submission (requires --confirm)")
@@ -347,12 +377,15 @@ def main() -> None:
         repeg_unfilled_orders(max_spread_bps=args.max_spread_bps, max_order_usd=args.max_order_usd)
         return
 
+    extra_p = {x.strip().upper() for x in args.preserve_tickers.split(",") if x.strip()}
     plan = build_rebalance_plan(
         gross_lev=args.gross_lev,
         top_k=args.top_k,
         max_spread_bps=args.max_spread_bps,
         max_order_usd=args.max_order_usd,
         engine=args.engine,
+        preserve_pillar3=(not args.no_preserve_pillar3),
+        extra_preserve=extra_p,
     )
     print(f"=== {plan['strategy']} Rebalance Plan (Equity=${plan['equity_usd']:.2f} @ {plan['effective_gross_lev']}x | {plan['kill_switch']}) ===")
     print(f"  Longs={plan['n_longs']} | Shorts={plan['n_shorts']} | Per-Leg=${plan['per_leg_usd']:.2f} | Total Gross=${plan['total_planned_gross_usd']:.2f}")
